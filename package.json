@@ -1,0 +1,18 @@
+{
+  "name": "game-sync-scheduler",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node auth-server.js",
+    "auth": "node auth-server.js",
+    "bot": "node discord-bot/index.js",
+    "web": "python -m http.server 8000",
+    "deploy": "firebase deploy --only hosting"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.18.2",
+    "firebase-admin": "^12.1.0"
+  }
+}
