@@ -17,6 +17,7 @@
 // =========================================
 
 import 'dotenv/config';
+import { randomUUID } from 'crypto';
 import express from 'express';
 import { createServer } from 'http';
 import { readFileSync } from 'fs';
@@ -101,14 +102,32 @@ if (MISSING.length > 0) {
 const DISCORD_API = 'https://discord.com/api/v10';
 const SCOPES      = 'identify email';
 
+// ── 임시 토큰 저장소 (URI Too Long 방지) ──────
+// Firebase Custom Token은 ~1000자 JWT라 URL 파라미터로 전달 불가
+// key(UUID) → { token, meta, expireAt } 형식으로 메모리에 임시 보관 (1회용, 60초 TTL)
+const pendingTokens = new Map();
+
+// 만료된 토큰 자동 정리 (5분 간격)
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, val] of pendingTokens) {
+    if (val.expireAt < now) pendingTokens.delete(key);
+  }
+}, 5 * 60 * 1000);
+
 // ── Express 앱 ───────────────────────────
 const app = express();
 app.use(express.json());
 
-// CORS — 로컬 개발 전용 (python http.server 와 포트가 다름)
+// CORS — Firebase Hosting(gamecal-98c10.web.app) → Render(gamesync-auth.onrender.com) 크로스 오리진 처리
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  // Preflight(OPTIONS) 요청에 즉시 응답
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
   next();
 });
 
@@ -192,18 +211,88 @@ app.get('/auth/discord/callback', async (req, res) => {
     console.log(`[Auth Server] ✅ Discord 로그인 성공: ${discordUser.username} (uid: ${firebaseUid})`);
 
     // 5. 클라이언트로 토큰 전달 (auth-callback.html 경유)
+    // ⚠️ URI Too Long 방지: Firebase Custom Token(~1000자 JWT)을 URL 파라미터로 직접 전달하면
+    //    414 에러 발생. 대신 서버 메모리에 임시 저장하고 짧은 key만 URL로 전달.
+    const sessionKey = randomUUID(); // 36자 UUID
+    pendingTokens.set(sessionKey, {
+      token:     customToken,
+      uid:       firebaseUid,
+      username:  discordUser.username,
+      avatar:    avatarUrl,
+      email:     discordUser.email || '',
+      expireAt:  Date.now() + 60_000, // 60초 TTL (1회 사용 후 삭제됨)
+    });
+
     const redirectUrl = new URL(`${WEB_APP_URL}/auth-callback.html`);
-    redirectUrl.searchParams.set('token',    customToken);
-    redirectUrl.searchParams.set('uid',      firebaseUid);
-    redirectUrl.searchParams.set('username', discordUser.username);
-    redirectUrl.searchParams.set('avatar',   avatarUrl);
-    redirectUrl.searchParams.set('email',    discordUser.email || '');
+    redirectUrl.searchParams.set('session_key', sessionKey);
 
     res.redirect(redirectUrl.toString());
 
   } catch (err) {
     console.error('[Auth Server] ❌ OAuth 처리 오류:', err.message);
     res.redirect(`${WEB_APP_URL}/index.html?error=${encodeURIComponent(err.message)}`);
+  }
+});
+
+// ──────────────────────────────────────────
+//  GET /auth/token/:key
+//  클라이언트가 session_key로 토큰 데이터를 한 번만 조회
+// ──────────────────────────────────────────
+app.get('/auth/token/:key', (req, res) => {
+  const entry = pendingTokens.get(req.params.key);
+  if (!entry) {
+    return res.status(404).json({ error: 'session_not_found' });
+  }
+  if (entry.expireAt < Date.now()) {
+    pendingTokens.delete(req.params.key);
+    return res.status(410).json({ error: 'session_expired' });
+  }
+  // 1회용: 조회 즉시 삭제
+  pendingTokens.delete(req.params.key);
+  res.json({
+    token:    entry.token,
+    uid:      entry.uid,
+    username: entry.username,
+    avatar:   entry.avatar,
+    email:    entry.email,
+  });
+});
+
+// ──────────────────────────────────────────
+//  GET /api/steam/search?q={query}
+//  → Steam Store 검색 API 프록시 (CORS 우회)
+// ──────────────────────────────────────────
+app.get('/api/steam/search', async (req, res) => {
+  const query = (req.query.q || '').trim();
+  if (!query) return res.json({ items: [] });
+
+  try {
+    const steamUrl = `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(query)}&l=english&cc=KR`;
+    const response = await fetch(steamUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept': 'application/json',
+      },
+    });
+
+    if (!response.ok) throw new Error(`Steam API ${response.status}`);
+    const data = await response.json();
+
+    const items = (data.items || [])
+      .filter(item => item.type === 'game' || !item.type)
+      .slice(0, 10)
+      .map(item => ({
+        appid:       item.id,
+        name:        item.name,
+        headerImage: `https://cdn.akamai.steamstatic.com/steam/apps/${item.id}/header.jpg`,
+        storeUrl:    `https://store.steampowered.com/app/${item.id}/`,
+        tiny_image:  item.tiny_image || null,
+      }));
+
+    res.json({ items });
+  } catch (err) {
+    console.error('[Steam Search Error]', err.message);
+    res.status(500).json({ error: err.message, items: [] });
   }
 });
 
