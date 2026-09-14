@@ -266,20 +266,21 @@ app.get('/api/steam/search', async (req, res) => {
   const query = (req.query.q || '').trim();
   if (!query) return res.json({ items: [] });
 
-  try {
-    const steamUrl = `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(query)}&l=english&cc=KR`;
-    const response = await fetch(steamUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Accept': 'application/json',
-      },
-    });
+  // 브라우저처럼 보이는 헤더 (Steam IP 차단 우회)
+  const BROWSER_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    'Accept': 'application/json, text/javascript, */*; q=0.01',
+    'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Accept-Encoding': 'gzip, deflate, br',
+    'Referer': 'https://store.steampowered.com/',
+    'Origin': 'https://store.steampowered.com',
+    'X-Requested-With': 'XMLHttpRequest',
+    'Connection': 'keep-alive',
+  };
 
-    if (!response.ok) throw new Error(`Steam API ${response.status}`);
-    const data = await response.json();
-
-    const items = (data.items || [])
-      .filter(item => item.type === 'game' || !item.type)
+  function parseSteamItems(data) {
+    return (data.items || [])
+      .filter(item => item.type === 'game' || item.type === 'app' || !item.type)
       .slice(0, 10)
       .map(item => ({
         appid:       item.id,
@@ -288,12 +289,74 @@ app.get('/api/steam/search', async (req, res) => {
         storeUrl:    `https://store.steampowered.com/app/${item.id}/`,
         tiny_image:  item.tiny_image || null,
       }));
-
-    res.json({ items });
-  } catch (err) {
-    console.error('[Steam Search Error]', err.message);
-    res.status(500).json({ error: err.message, items: [] });
   }
+
+  // 1순위: storesearch API (기본)
+  try {
+    const url = `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(query)}&l=english&cc=KR`;
+    const response = await fetch(url, { headers: BROWSER_HEADERS });
+    if (!response.ok) throw new Error(`${response.status}`);
+    const data = await response.json();
+    const items = parseSteamItems(data);
+    if (items.length > 0) {
+      console.log(`[Steam①] "${query}" → ${items.length}개`);
+      return res.json({ items });
+    }
+    throw new Error('빈 결과');
+  } catch (e1) {
+    console.warn('[Steam①] 실패:', e1.message);
+  }
+
+  // 2순위: storesearch API (파라미터 변경 — cc 제거)
+  try {
+    const url = `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(query)}&l=english`;
+    const response = await fetch(url, { headers: BROWSER_HEADERS });
+    if (!response.ok) throw new Error(`${response.status}`);
+    const data = await response.json();
+    const items = parseSteamItems(data);
+    if (items.length > 0) {
+      console.log(`[Steam②] "${query}" → ${items.length}개`);
+      return res.json({ items });
+    }
+    throw new Error('빈 결과');
+  } catch (e2) {
+    console.warn('[Steam②] 실패:', e2.message);
+  }
+
+  // 3순위: search/suggest API
+  try {
+    const url = `https://store.steampowered.com/search/suggest?term=${encodeURIComponent(query)}&f=games&cc=KR&l=english&v=26`;
+    const response = await fetch(url, { headers: BROWSER_HEADERS });
+    if (!response.ok) throw new Error(`${response.status}`);
+    const html = await response.text();
+
+    // HTML 파싱: <a data-ds-appid="..."><div class="match_name">...</div>
+    const items = [];
+    const rows = html.match(/<a[^>]+data-ds-appid="(\d+)"[^>]*>[\s\S]*?<\/a>/g) || [];
+    for (const row of rows.slice(0, 10)) {
+      const appid = (row.match(/data-ds-appid="(\d+)"/) || [])[1];
+      const name  = (row.match(/<div class="match_name">([^<]+)<\/div>/) || [])[1];
+      if (appid && name) {
+        items.push({
+          appid,
+          name: name.trim(),
+          headerImage: `https://cdn.akamai.steamstatic.com/steam/apps/${appid}/header.jpg`,
+          storeUrl: `https://store.steampowered.com/app/${appid}/`,
+          tiny_image: null,
+        });
+      }
+    }
+    if (items.length > 0) {
+      console.log(`[Steam③suggest] "${query}" → ${items.length}개`);
+      return res.json({ items });
+    }
+    throw new Error('빈 결과');
+  } catch (e3) {
+    console.warn('[Steam③suggest] 실패:', e3.message);
+  }
+
+  console.warn(`[Steam] "${query}" 모든 방법 실패`);
+  res.json({ items: [] });
 });
 
 // ── 서버 시작 ────────────────────────────
