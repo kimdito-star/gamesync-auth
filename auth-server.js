@@ -24,6 +24,7 @@ import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import admin from 'firebase-admin';
+import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = dirname(__filename);
@@ -78,6 +79,9 @@ if (!admin.apps.length) {
     databaseURL: `https://${serviceAccount.project_id}.firebaseio.com`,
   });
 }
+
+const firestoreDbId = process.env.FIREBASE_DATABASE_ID || 'gamecal';
+const db = getFirestore(admin.app(), firestoreDbId);
 
 // ── 환경 변수 ─────────────────────────────
 const {
@@ -359,6 +363,147 @@ app.get('/api/steam/search', async (req, res) => {
   res.json({ items: [] });
 });
 
+// ──────────────────────────────────────────
+//  GET /api/discord/members
+//  → 관리자 인증 후 Discord 서버 전체 멤버 조회 및 Firestore 동기화
+// ──────────────────────────────────────────
+async function verifyAdminRequest(req) {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    const err = new Error('인증 토큰이 필요합니다.');
+    err.status = 401;
+    throw err;
+  }
+  const idToken = authHeader.slice(7).trim();
+  const decoded = await admin.auth().verifyIdToken(idToken);
+  const userDoc = await db.collection('users').doc(decoded.uid).get();
+  if (!userDoc.exists || userDoc.data()?.isAdmin !== true) {
+    const err = new Error('관리자 권한이 필요합니다.');
+    err.status = 403;
+    throw err;
+  }
+  return decoded;
+}
+
+async function fetchGuildMembersViaRest(botToken, guildId) {
+  const headers = { Authorization: `Bot ${botToken}` };
+  let guildName = 'Discord 서버';
+  try {
+    const gRes = await fetch(`${DISCORD_API}/guilds/${guildId}`, { headers });
+    if (gRes.ok) {
+      const gData = await gRes.json();
+      guildName = gData.name || guildName;
+    }
+  } catch (_) {}
+
+  const allRaw = [];
+  let after = '0';
+  while (true) {
+    const url = `${DISCORD_API}/guilds/${guildId}/members?limit=1000&after=${after}`;
+    const res = await fetch(url, { headers });
+    if (!res.ok) {
+      const txt = await res.text();
+      const err = new Error(`Discord API ${res.status}: ${txt}`);
+      err.status = res.status;
+      err.rawBody = txt;
+      throw err;
+    }
+    const page = await res.json();
+    if (!Array.isArray(page) || page.length === 0) break;
+    allRaw.push(...page);
+    if (page.length < 1000) break;
+    after = page[page.length - 1]?.user?.id || '0';
+    if (after === '0') break;
+  }
+
+  const members = allRaw
+    .filter(m => m.user && !m.user.bot)
+    .map(m => {
+      const u = m.user;
+      const avatarUrl = m.avatar
+        ? `https://cdn.discordapp.com/guilds/${guildId}/users/${u.id}/avatars/${m.avatar}.png?size=128`
+        : (u.avatar
+          ? `https://cdn.discordapp.com/avatars/${u.id}/${u.avatar}.png?size=128`
+          : `https://cdn.discordapp.com/embed/avatars/${(parseInt(u.discriminator || '0', 10) || 0) % 5}.png`);
+      return {
+        discordId:   u.id,
+        username:    u.username || '',
+        displayName: m.nick || u.global_name || u.username || '유저',
+        globalName:  u.global_name || '',
+        avatarUrl,
+        isBooster:   Boolean(m.premium_since),
+        joinedAt:    m.joined_at || null,
+      };
+    });
+
+  return { guildId, guildName, members };
+}
+
+app.get('/api/discord/members', async (req, res) => {
+  try {
+    await verifyAdminRequest(req);
+  } catch (authErr) {
+    return res.status(authErr.status || 401).json({ error: authErr.message });
+  }
+
+  const botToken = process.env.DISCORD_BOT_TOKEN;
+  const guildId  = process.env.DISCORD_GUILD_ID;
+
+  if (botToken && guildId && !botToken.includes('YOUR_') && !guildId.includes('YOUR_')) {
+    try {
+      const result = await fetchGuildMembersViaRest(botToken, guildId);
+      await db.collection('settings').doc('discord_members').set({
+        guildId:     result.guildId,
+        guildName:   result.guildName,
+        members:     result.members,
+        memberCount: result.members.length,
+        syncedAt:    FieldValue.serverTimestamp(),
+        syncSource:  'auth_server_rest',
+      }, { merge: true });
+
+      return res.json({
+        guildId:     result.guildId,
+        guildName:   result.guildName,
+        members:     result.members,
+        memberCount: result.members.length,
+        fromCache:   false,
+      });
+    } catch (apiErr) {
+      console.warn('[Discord Members REST Error]', apiErr.message);
+      const snap = await db.collection('settings').doc('discord_members').get().catch(() => null);
+      const cached = snap && snap.exists ? snap.data() : null;
+      return res.status(apiErr.status === 403 ? 403 : 502).json({
+        error: apiErr.message,
+        code: apiErr.status === 403 ? 'INTENT_OR_PERMISSION_REQUIRED' : 'DISCORD_API_ERROR',
+        cached: cached ? {
+          guildName: cached.guildName || 'Discord 서버',
+          members: cached.members || [],
+          memberCount: (cached.members || []).length,
+        } : null,
+      });
+    }
+  }
+
+  try {
+    const snap = await db.collection('settings').doc('discord_members').get();
+    if (snap.exists && Array.isArray(snap.data().members)) {
+      const d = snap.data();
+      return res.json({
+        guildId:     d.guildId || '',
+        guildName:   d.guildName || 'Discord 서버',
+        members:     d.members,
+        memberCount: d.members.length,
+        fromCache:   true,
+      });
+    }
+  } catch (_) {}
+
+  return res.status(503).json({
+    error: '서버에 DISCORD_BOT_TOKEN 또는 DISCORD_GUILD_ID가 설정되지 않았습니다.',
+    code: 'BOT_ENV_MISSING',
+  });
+});
+
 // ── 서버 시작 ────────────────────────────
 const PORT = parseInt(AUTH_SERVER_PORT, 10);
 createServer(app).listen(PORT, () => {
@@ -372,4 +517,3 @@ createServer(app).listen(PORT, () => {
   console.log(` → Discord 로그인: ${WEB_APP_URL === 'http://localhost:8000' ? `http://localhost:${PORT}` : REDIRECT_URI.replace('/auth/discord/callback', '')}/auth/discord`);
   console.log('==================================================');
 });
-
