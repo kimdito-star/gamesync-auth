@@ -446,8 +446,8 @@ app.get('/api/discord/members', async (req, res) => {
     return res.status(authErr.status || 401).json({ error: authErr.message });
   }
 
-  const botToken = process.env.DISCORD_BOT_TOKEN;
-  const guildId  = process.env.DISCORD_GUILD_ID;
+  const botToken = (process.env.DISCORD_BOT_TOKEN || '').trim();
+  const guildId  = (process.env.DISCORD_GUILD_ID || '').trim();
 
   if (botToken && guildId && !botToken.includes('YOUR_') && !guildId.includes('YOUR_')) {
     try {
@@ -470,6 +470,64 @@ app.get('/api/discord/members', async (req, res) => {
       });
     } catch (apiErr) {
       console.warn('[Discord Members REST Error]', apiErr.message);
+
+      // 404 Unknown Guild 인 경우: 봇이 실제 참여 중인 서버 목록 자동 확인 및 1개 서버면 자동 폴백
+      if (apiErr.status === 404) {
+        try {
+          const botHeaders = { Authorization: `Bot ${botToken}` };
+          const [meRes, guildsRes] = await Promise.all([
+            fetch(`${DISCORD_API}/users/@me`, { headers: botHeaders }),
+            fetch(`${DISCORD_API}/users/@me/guilds`, { headers: botHeaders }),
+          ]);
+          const botMe = meRes.ok ? await meRes.json() : null;
+          const botGuilds = guildsRes.ok ? await guildsRes.json() : [];
+
+          if (Array.isArray(botGuilds) && botGuilds.length === 1) {
+            const fallbackGuild = botGuilds[0];
+            console.log(`[Discord Members] Guild ID(${guildId}) 미발견 → 봇이 참여 중인 유일한 서버(${fallbackGuild.name} / ${fallbackGuild.id})로 자동 폴백`);
+            const fallbackResult = await fetchGuildMembersViaRest(botToken, fallbackGuild.id);
+            await db.collection('settings').doc('discord_members').set({
+              guildId:     fallbackResult.guildId,
+              guildName:   fallbackResult.guildName,
+              members:     fallbackResult.members,
+              memberCount: fallbackResult.members.length,
+              syncedAt:    FieldValue.serverTimestamp(),
+              syncSource:  'auth_server_rest_auto_guild',
+            }, { merge: true });
+
+            return res.json({
+              guildId:     fallbackResult.guildId,
+              guildName:   fallbackResult.guildName,
+              members:     fallbackResult.members,
+              memberCount: fallbackResult.members.length,
+              fromCache:   false,
+              autoDetectedGuild: true,
+            });
+          }
+
+          const botId = botMe?.id || DISCORD_CLIENT_ID;
+          const inviteUrl = `https://discord.com/oauth2/authorize?client_id=${botId}&scope=bot&permissions=1024`;
+          if (Array.isArray(botGuilds) && botGuilds.length === 0) {
+            return res.status(404).json({
+              error: `봇(${botMe?.username || 'Discord Bot'})이 아직 어떤 디스코드 서버에도 초대되어 있지 않습니다.`,
+              code: 'BOT_NOT_IN_GUILD',
+              botUsername: botMe?.username || '',
+              inviteUrl,
+            });
+          }
+
+          return res.status(404).json({
+            error: `설정된 DISCORD_GUILD_ID(${guildId}) 서버를 찾을 수 없습니다. 서버 ID를 다시 확인해주세요.`,
+            code: 'UNKNOWN_GUILD',
+            configuredGuildId: guildId,
+            availableGuilds: botGuilds.map(g => ({ id: g.id, name: g.name })),
+            inviteUrl,
+          });
+        } catch (diagErr) {
+          console.warn('[Discord Guild Diagnostic Error]', diagErr.message);
+        }
+      }
+
       const snap = await db.collection('settings').doc('discord_members').get().catch(() => null);
       const cached = snap && snap.exists ? snap.data() : null;
       return res.status(apiErr.status === 403 ? 403 : 502).json({
